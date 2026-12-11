@@ -517,10 +517,11 @@ function buildMergePrompt(existingSummary, messages, tokenLimit) {
         .map(message => `${message.speaker}: ${message.text}`)
         .join("\n\n");
 
-    return `TASK: You maintain a single running summary of an ongoing roleplay/story for context continuity. Merge the NEW MESSAGES below into the EXISTING SUMMARY, producing one updated summary that replaces it entirely.
+    return `TASK: You maintain a single running summary of an ongoing story for context continuity. Merge the NEW MESSAGES below into the EXISTING SUMMARY, producing one updated summary that replaces it entirely.
 
 Rules:
 - Preserve all plot-critical details, character facts, relationships, and unresolved threads from the existing summary unless they are now outdated or contradicted by the new messages.
+- Maintain scene continuity naturally: track time of day, important aspects of the relationships between characters, location, surroundings and relevant items, recent events, characters' positions, clothing changes, and {{char}}'s current state. Preserve established details unless changed by events.
 - Integrate the new events concisely — do not just append, actually merge and re-condense.
 - The result MUST fit within approximately ${tokenLimit} tokens (roughly ${Math.round(tokenLimit * getCharsPerToken())} characters). If needed, compress older/less important details to make room for new ones.
 - Output plain text only: no markdown, no headers, no lists, no preamble, no explanations — just the updated summary paragraph(s).
