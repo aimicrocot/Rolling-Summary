@@ -520,6 +520,7 @@ function buildMergePrompt(existingSummary, messages, tokenLimit) {
     return `TASK: You maintain a single running summary of an ongoing story for context continuity. Merge the NEW MESSAGES below into the EXISTING SUMMARY, producing one updated summary that replaces it entirely.
 
 Rules:
+- Do not let new facts displace important old facts: preserve what is essential to the story, the plot, and their consistency.
 - Preserve all plot-critical details, character facts, relationships, and unresolved threads from the existing summary unless they are now outdated or contradicted by the new messages.
 - Maintain scene continuity naturally: track time of day, important aspects of the relationships between characters, location, surroundings and relevant items, recent events, characters' positions, clothing changes, and {{char}}'s current state. Preserve established details unless changed by events.
 - Integrate the new events concisely — do not just append, actually merge and re-condense.
