@@ -2,7 +2,7 @@ import { extension_settings, getContext } from "../../../extensions.js";
 import { saveSettingsDebounced, eventSource, event_types } from "../../../../script.js";
 
 const extensionName = "Rolling-Summary";
-const extensionVersion = "1.0.1";
+const extensionVersion = "1.0.2";
 
 // Папка на диске задаёт путь к статике, а не название расширения: установка через
 // Extensions → Install даёт "Rolling-Summary", а ZIP с GitHub распаковывается в
@@ -45,7 +45,10 @@ const defaultSettings = {
 
 let isScanning = false; // одновременно допускаем только один запрос к суммаризатору
 let isEditingSummary = false; // перерисовка панели не должна убивать открытый редактор
-let pendingCommits = new Map(); // скан асинхронный — если чат сменился, паркуем результат здесь
+let pendingCommits = new Map(); // скан асинхронный — если чат сменился, паркуем результат здесь (ключ — chatKey)
+let scanChatKey = null; // для какого чата идёт текущий скан
+let scanMessageCount = 0;
+let scanStartedAt = 0;
 let activeScanController = null; // позволяет отменить зависший запрос кнопкой Cancel
 let autoScanPausedUntil = 0;
 let scanTimerId = null;
@@ -141,7 +144,7 @@ function cleanSummaryText(text) {
 // Глобальные настройки остаются в extension_settings — они не привязаны к чату.
 
 function defaultState() {
-    return { summary: "", isHidden: false, lastScanned: 0 };
+    return { summary: "", isHidden: false, lastScanned: 0, owner: "" };
 }
 
 function normalizeState(raw) {
@@ -150,24 +153,55 @@ function normalizeState(raw) {
     return {
         summary: typeof source.summary === "string" ? source.summary : "",
         isHidden: source.isHidden === true,
-        lastScanned: Number.isFinite(lastScanned) && lastScanned > 0 ? Math.floor(lastScanned) : 0
+        lastScanned: Number.isFinite(lastScanned) && lastScanned > 0 ? Math.floor(lastScanned) : 0,
+        owner: typeof source.owner === "string" ? source.owner : ""
     };
+}
+
+// Уникальный ключ ОТКРЫТОГО чата: персонаж/группа + имя файла чата + integrity.
+// integrity — uuid, который ядро SillyTavern записывает в chat_metadata каждого чата
+// при загрузке; он переживает переименование файла. Пока чат грузится, chat_metadata
+// пустой ({}), integrity в нём нет — ключа нет, и любые записи/сканы/инъекции
+// в этот момент блокируются. Сравнивать только chatId недостаточно: он меняется
+// раньше, чем успевают подмениться сообщения и метаданные.
+function getChatKey() {
+    const context = getContext();
+    const chatId = context?.chatId;
+    const integrity = context?.chatMetadata?.integrity;
+    if (!chatId || !integrity || !Array.isArray(context?.chat)) return null;
+    const scope = context.groupId
+        ? `group:${context.groupId}`
+        : `char:${context.characters?.[context.characterId]?.avatar ?? context.characterId}`;
+    return `${scope}|${chatId}|${integrity}`;
 }
 
 // Всегда берём свежий getContext(): chatMetadata — это снимок, а ядро
 // переприсваивает chat_metadata при каждой загрузке чата.
 function readState() {
-    return normalizeState(getContext()?.chatMetadata?.[METADATA_KEY]);
+    const metadata = getContext()?.chatMetadata;
+    const state = normalizeState(metadata?.[METADATA_KEY]);
+    // Память помечена владельцем. Если метка не совпала с текущим чатом — это
+    // чужая память (скопированные метаданные и т.п.): не показываем и не
+    // подмешиваем в промпт. Следующая запись её перезапишет.
+    if (state.owner && metadata?.integrity && state.owner !== metadata.integrity) {
+        return defaultState();
+    }
+    return state;
 }
 
-function writeState(state) {
+// expectedKey — для всех отложенных записей: если открыт уже другой чат,
+// запись отклоняется, а не попадает «в то, что сейчас открыто».
+function writeState(state, expectedKey = null) {
     const context = getContext();
-    // Без открытого чата chat_metadata — пустой объект-сирота: запись туда никуда
-    // не сохранится, зато дёрнет лишнее сохранение чата.
-    if (!context?.chatMetadata || !context.chatId) return false;
+    const key = getChatKey();
+    // Без полностью загруженного чата запись некуда сохранять, зато она дёрнет
+    // лишнее сохранение (а в окне переключения — рискует задеть чужой файл).
+    if (!key) return false;
+    if (expectedKey && expectedKey !== key) return false;
+    const toStore = { ...normalizeState(state), owner: context.chatMetadata.integrity };
     // updateChatMetadata делает поверхностный merge верхнего уровня, поэтому
     // объект памяти передаём целиком.
-    context.updateChatMetadata({ [METADATA_KEY]: state }, false);
+    context.updateChatMetadata({ [METADATA_KEY]: toStore }, false);
     context.saveMetadataDebounced();
     return true;
 }
@@ -178,37 +212,48 @@ function patchState(patch) {
     return writeState(state);
 }
 
+// Память, сохранённая прошлыми версиями, владельца не имеет: при открытии чата
+// «усыновляем» её, чтобы дальше она была привязана именно к этому чату.
+function adoptLegacyState() {
+    const context = getContext();
+    const metadata = context?.chatMetadata;
+    const raw = metadata?.[METADATA_KEY];
+    if (!getChatKey() || !raw || typeof raw !== "object" || raw.owner) return;
+    context.updateChatMetadata({ [METADATA_KEY]: { ...normalizeState(raw), owner: metadata.integrity } }, false);
+    context.saveMetadataDebounced();
+}
+
 // Записывает результат в тот чат, для которого он считался.
-function commitState(chatId, state) {
-    if (chatId && chatId === getCurrentChatId()) return writeState(state);
-    if (chatId) pendingCommits.set(chatId, state);
+function commitState(chatKey, state) {
+    if (!chatKey) return false;
+    if (chatKey === getChatKey()) return writeState(state, chatKey);
+    pendingCommits.set(chatKey, state);
     return false;
 }
 
 // Результат скана накладываем на СВЕЖЕЕ состояние чата, а не пишем снимок,
 // сделанный до запроса: пока модель думала, пользователь мог нажать Hide/Show,
 // и перезапись снимком молча откатила бы это.
-function commitScanResult(chatId, scanned, hideNow) {
-    if (chatId && chatId === getCurrentChatId()) {
+function commitScanResult(chatKey, scanned, hideNow) {
+    if (!chatKey) return false;
+    if (chatKey === getChatKey()) {
         const fresh = readState();
         fresh.summary = scanned.summary;
         fresh.lastScanned = scanned.lastScanned;
         if (hideNow) fresh.isHidden = true;
-        return writeState(fresh);
+        return writeState(fresh, chatKey);
     }
-    if (chatId) {
-        if (hideNow) scanned.isHidden = true;
-        pendingCommits.set(chatId, scanned);
-    }
+    if (hideNow) scanned.isHidden = true;
+    pendingCommits.set(chatKey, scanned);
     return false;
 }
 
 function flushPendingCommit() {
-    const chatId = getCurrentChatId();
-    if (!chatId || !pendingCommits.has(chatId)) return;
-    const state = pendingCommits.get(chatId);
-    pendingCommits.delete(chatId);
-    if (writeState(state)) {
+    const chatKey = getChatKey();
+    if (!chatKey || !pendingCommits.has(chatKey)) return;
+    const state = pendingCommits.get(chatKey);
+    pendingCommits.delete(chatKey);
+    if (writeState(state, chatKey)) {
         toastr.info("Результаты сканирования, законченного в другом чате, применены", "Rolling Summary");
     }
 }
@@ -245,7 +290,7 @@ function interceptGeneration(coreChat, _contextSize, _abort, type) {
     try {
         // Тихие генерации — это чужие служебные запросы: встроенный Summarize, /gen,
         // промпт для картинки. Им нужна полная история, обрезать её нельзя.
-        if (type === "quiet" || !isHidingActive()) {
+        if (type === "quiet" || !getChatKey() || !isHidingActive()) {
             setPromptInjection("");
             return;
         }
@@ -275,7 +320,7 @@ function applyVisualHiding() {
     const chat = getChatArray();
 
     let hiddenIds = new Set();
-    if (chat && isHidingActive()) {
+    if (chat && getChatKey() && isHidingActive()) {
         const visible = getModelVisibleIndices(chat);
         const cutCount = visible.length - getSkipCount();
         if (cutCount > 0) hiddenIds = new Set(visible.slice(0, cutCount));
@@ -608,8 +653,8 @@ function checkSummaryPlausible(updated, existingSummary, messages) {
 }
 
 // Индикатор состояния в панели: видно, что запрос идёт, сколько он уже длится,
-// и что его можно отменить. Раньше при зависании не было вообще никаких признаков.
-function setScanningUi(active, count = 0) {
+// и что его можно отменить. Если скан идёт для другого чата — так и пишем.
+function setScanningUi(active) {
     clearInterval(scanTimerId);
     scanTimerId = null;
 
@@ -623,10 +668,10 @@ function setScanningUi(active, count = 0) {
     }
 
     button.val("Cancel");
-    const startedAt = Date.now();
     const render = () => {
-        const seconds = Math.floor((Date.now() - startedAt) / 1000);
-        status.text(`Идёт запрос (${count} сообщ.)… ${seconds} с. Нажмите Cancel, чтобы отменить.`);
+        const seconds = Math.floor((Date.now() - scanStartedAt) / 1000);
+        const other = scanChatKey && scanChatKey !== getChatKey() ? " в другом чате" : "";
+        status.text(`Идёт запрос${other} (${scanMessageCount} сообщ.)… ${seconds} с. Нажмите Cancel, чтобы отменить.`);
     };
     render();
     scanTimerId = setInterval(render, 1000);
@@ -647,11 +692,11 @@ async function runScan({ manual = false } = {}) {
         return;
     }
 
-    // Чат фиксируем один раз: все записи ниже идут по этому id, даже если
+    // Чат фиксируем один раз: все записи ниже идут по этому ключу, даже если
     // пользователь переключится в другой чат, пока модель думает.
-    const chatId = getCurrentChatId();
-    if (!chatId) {
-        if (manual) toastr.warning("Open the chat first", "Rolling Summary");
+    const chatKey = getChatKey();
+    if (!chatKey) {
+        if (manual) toastr.warning("Open the chat first (or wait until it finishes loading)", "Rolling Summary");
         return;
     }
 
@@ -688,15 +733,18 @@ async function runScan({ manual = false } = {}) {
         // запись откатила бы курсор, заставив пересканировать уже учтённое.
         if (endIndex > state.lastScanned) {
             state.lastScanned = endIndex;
-            commitState(chatId, state);
+            commitState(chatKey, state);
         }
         return;
     }
 
     isScanning = true;
+    scanChatKey = chatKey;
+    scanMessageCount = messagesToScan.length;
+    scanStartedAt = Date.now();
     activeScanController = new AbortController();
-    setScanningUi(true, messagesToScan.length);
-    console.log(`[${extensionName}] Scan started: ${messagesToScan.length} messages, chat ${chatId}`);
+    setScanningUi(true);
+    console.log(`[${extensionName}] Scan started: ${messagesToScan.length} messages, chat ${chatKey}`);
 
     try {
         const ok = await scanMessages(messagesToScan, state, activeScanController.signal);
@@ -707,13 +755,17 @@ async function runScan({ manual = false } = {}) {
                 lastScanned: Math.max(state.lastScanned, endIndex)
             };
             const hideNow = Boolean(extension_settings[extensionName].autoHide && scanned.summary.length > 0);
-            commitScanResult(chatId, scanned, hideNow);
-            toastr.success("Готово!", "Rolling Summary");
+            const appliedNow = commitScanResult(chatKey, scanned, hideNow);
+            if (appliedNow) {
+                toastr.success("Готово!", "Rolling Summary");
+            } else if (pendingCommits.has(chatKey)) {
+                toastr.info("Саммари готово и применится, когда вы вернётесь в тот чат", "Rolling Summary");
+            }
         }
 
         // Пока шёл запрос, пользователь мог уйти в другой чат — тогда панель и подсветка
         // относятся уже не к тому чату, который мы сканировали.
-        if (getCurrentChatId() === chatId) refreshUi();
+        if (getChatKey() === chatKey) refreshUi();
     } catch (error) {
         if (error instanceof ScanCancelledError) {
             console.log(`[${extensionName}] Scan cancelled`);
@@ -731,14 +783,18 @@ async function runScan({ manual = false } = {}) {
         // Гарантированно снимаем блокировку, что бы ни случилось внутри.
         isScanning = false;
         activeScanController = null;
+        scanChatKey = null;
         setScanningUi(false);
     }
 }
 
-async function handleChatEvent() {
+async function handleChatEvent(expectedKey = null) {
     if (!extension_settings[extensionName].autoScan) return;
     if (isScanning || Date.now() < autoScanPausedUntil) return;
-    if (!getCurrentChatId() || !getChatArray()) return;
+    const currentKey = getChatKey();
+    if (!currentKey || !getChatArray()) return;
+    // Событие относилось к одному чату, а за время задержки открыли другой.
+    if (expectedKey && expectedKey !== currentKey) return;
 
     const endIndex = getVisibleCount() - getSkipCount();
     if (endIndex <= 0) return;
@@ -874,7 +930,7 @@ function updateMaxSkip() {
 // Удаление сообщений может увести курсор за конец чата — тогда следующий скан решит,
 // что сканировать нечего, и новые сообщения молча выпадут из памяти.
 function clampScanCursor() {
-    if (!getCurrentChatId() || !getChatArray()) return;
+    if (!getChatKey() || !getChatArray()) return;
     const visibleCount = getVisibleCount();
     if (getLastScanned() > visibleCount) patchState({ lastScanned: visibleCount });
 }
@@ -1006,20 +1062,27 @@ function bindSettingsHandlers() {
 function bindChatEvents() {
     eventSource.on(event_types.CHAT_CHANGED, () => {
         isEditingSummary = false;
+        // Сначала гасим инъекцию прошлого чата: дальше она выставится заново,
+        // но уже по памяти того чата, который открыт сейчас.
+        setPromptInjection("");
+        adoptLegacyState();
         flushPendingCommit();
         clampScanCursor();
         updateMaxSkip();
         refreshUi();
+        // Панель могла остаться в состоянии «идёт запрос» от другого чата.
+        if (isScanning) setScanningUi(true);
     });
 
     eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, () => {
         updateMaxSkip();
         refreshUi();
+        const keyAtEvent = getChatKey();
         // Не блокируем пайплайн ST: он ждёт этот обработчик перед сохранением чата.
         // Небольшая задержка — чтобы фоновый запрос не стартовал посреди финализации
         // сообщения (сохранение чата, события других расширений).
         setTimeout(() => {
-            handleChatEvent().catch(err => console.error(`[${extensionName}] Auto-scan failed:`, err));
+            handleChatEvent(keyAtEvent).catch(err => console.error(`[${extensionName}] Auto-scan failed:`, err));
         }, 500);
     });
 
@@ -1057,7 +1120,7 @@ jQuery(async () => {
             get state() { return readState(); },
             get isScanning() { return isScanning; },
             get pendingCommits() { return pendingCommits; },
-            getCurrentChatId, getChatArray, getVisibleCount,
+            getCurrentChatId, getChatKey, adoptLegacyState, getChatArray, getVisibleCount,
             readState, writeState, patchState, commitState, flushPendingCommit,
             getSummary, getIsHidden, getLastScanned,
             isHidingActive, getModelVisibleIndices,
